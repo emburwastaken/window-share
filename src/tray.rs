@@ -19,10 +19,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+
 const CB_MSG: u32 = WM_APP + 1;
 const UID: u32 = 1;
 const ID_LINK: usize = 101;
 const ID_QUIT: usize = 102;
+const ID_OFF: usize = 103;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Stop auto-starting at logon (script-free "remove" from the tray).
+fn disable_autostart() {
+    let _ = Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["delete", RUN_KEY, "/v", "WindowShare", "/f"])
+        .status();
+}
 
 static URL: OnceLock<Vec<u16>> = OnceLock::new();
 static TITLE: OnceLock<Vec<u16>> = OnceLock::new();
@@ -69,8 +83,11 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         let link = wide("Show the link to send my friend");
         AppendMenuW(menu, MF_STRING, ID_LINK, link.as_ptr());
-        let quit = wide("Quit (stop sharing)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let quit = wide("Quit (stop sharing until next login)");
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit.as_ptr());
+        let off = wide("Turn off (stop and don't restart)");
+        AppendMenuW(menu, MF_STRING, ID_OFF, off.as_ptr());
 
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
@@ -106,6 +123,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else if id == ID_QUIT {
                 remove_icon(hwnd);
                 unsafe { PostQuitMessage(0) };
+            } else if id == ID_OFF {
+                disable_autostart();
+                remove_icon(hwnd);
+                unsafe { PostQuitMessage(0) };
             }
             0
         }
@@ -114,6 +135,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Show a simple info dialog (used for first-run setup feedback).
+pub fn alert(title: &str, text: &str) {
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide(text).as_ptr(),
+            wide(title).as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 

@@ -5,9 +5,9 @@
 What this is
 ------------
 A tiny helper that lets ONE friend see and control a single
-window on your PC -- for example your code editor. It does NOT
+window on your PC -- for example your Claude app. It does NOT
 show your whole screen, your files, or anything else. Only the
-one window your friend set it up for.
+one window it was set up for.
 
 It runs quietly in the background (a small icon near your clock)
 and starts with Windows, so your friend can reach that window
@@ -27,34 +27,32 @@ STEP 1 -- Install Tailscale (this is how the two PCs find each
      invite they sent. This puts both PCs on the same private
      network. (Nothing else uses it; it just links the two PCs.)
 
-   If your friend's PC isn't showing up for them, this step
-   isn't finished yet -- ask them to re-check the invite.
 
-
-STEP 2 -- Double-click  install.bat  (in this folder).
+STEP 2 -- Double-click  window-share.exe  (in this folder).
 
    * A blue "Windows protected your PC" box may appear. That's
      just because this is a brand-new file, not anything wrong.
      Click  "More info"  ->  "Run anyway".
-   * It sets everything up and shows you a LINK.
-   * Send that LINK to your friend. That's it -- you're done.
+   * It sets everything up by itself and shows you a LINK.
+   * A file called "Send this link to your friend" also appears
+     on your Desktop. Send that link to your friend. Done!
 
 From now on it starts by itself every time you turn on your PC.
+(No installer, no setup -- just that one double-click, once.)
 
 
 How do I know it's running?
 ---------------------------
 Look near the clock (bottom-right). There's a small icon.
-Right-click it to see "Sharing: <the app>" and to show the link
-again, or to Quit.
+Right-click it to see "Sharing: Claude", to show the link
+again, to Quit, or to Turn it off for good.
 
 
-How do I stop it / remove it?
------------------------------
-* Quick stop: right-click the tray icon near the clock -> Quit.
-  (It will start again next time you log in.)
-* Remove it for good: double-click  uninstall.bat  in this
-  folder. It stops it and stops it starting with Windows.
+How do I stop it?
+-----------------
+Right-click the tray icon near the clock, then choose:
+  * "Quit" -- stops now (starts again next time you log in), or
+  * "Turn off (stop and don't restart)" -- stops it for good.
 
 
 Is this safe?

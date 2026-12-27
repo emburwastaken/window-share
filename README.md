@@ -59,7 +59,7 @@ It asks which app your friend should share (e.g. `Code`), bakes a private key, a
 
 ### 3. Your friend installs it
 
-They unzip, read `READ ME FIRST.txt`, set up Tailscale once, and double-click `install.bat`. It prints a link like:
+They unzip, read `READ ME FIRST.txt`, set up Tailscale once, and **double-click `window-share.exe`**. It installs itself (copies into place, enables auto-start at logon, starts in the tray — no script to run) and shows a link like:
 
 ```
 http://100.x.y.z:47900/?k=<key>

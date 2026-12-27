@@ -44,9 +44,7 @@ if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Path $out | Out-Null
 
 Copy-Item $exe (Join-Path $out "window-share.exe") -Force
-foreach ($f in @("install.bat", "uninstall.bat", "READ ME FIRST.txt")) {
-  Copy-Item (Join-Path $here $f) (Join-Path $out $f) -Force
-}
+Copy-Item (Join-Path $here "READ ME FIRST.txt") (Join-Path $out "READ ME FIRST.txt") -Force
 
 $config = "{ ""token"": ""$token"", ""target"": ""$target"", ""port"": $port }"
 Set-Content -Path (Join-Path $out "config.json") -Value $config -Encoding ascii
@@ -61,8 +59,8 @@ Write-Host "  Send this zip to your friend:" -ForegroundColor Green
 Write-Host "      $zip"
 Write-Host ""
 Write-Host "  They unzip it, read 'READ ME FIRST.txt', set up Tailscale once,"
-Write-Host "  then double-click install.bat. It will show them a link to send"
-Write-Host "  back to you - paste that link into your browser to connect."
+Write-Host "  then double-click window-share.exe. It sets itself up and shows"
+Write-Host "  them a link to send back to you - paste it into your browser."
 Write-Host ""
 Write-Host "  (Sharing app: '$target'   Access key kept inside the bundle.)"
 Write-Host ""

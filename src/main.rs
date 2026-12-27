@@ -9,6 +9,9 @@ mod server;
 mod tray;
 mod win;
 
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +19,9 @@ use std::time::Duration;
 use jpeg_encoder::{ColorType, Encoder};
 use server::AppState;
 use tokio::sync::watch;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// Nearest-neighbour downscale so a 4K window doesn't choke the link.
 fn fit(rgb: Vec<u8>, w: u32, h: u32, max_w: u32) -> (Vec<u8>, u32, u32) {
@@ -166,8 +172,105 @@ fn run_agent(cfg: config::Config) {
     std::thread::spawn(move || serve(state, port));
 
     let url = access_url(cfg.port, &cfg.token);
+    write_desktop_link(&url); // refresh the "send this to your friend" note each start
     // Tray blocks on the main thread until the user quits.
     tray::run(&label, &url);
+}
+
+/// Drop the friend's link on the Desktop so it's easy to copy and send.
+fn write_desktop_link(url: &str) {
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(up)
+            .join("Desktop")
+            .join("Send this link to your friend.txt");
+        let body = format!(
+            "Send this link to your friend so they can see and control your shared window:\r\n\r\n{url}\r\n\r\n\
+             (If the link shows YOUR-PC-IP, finish setting up Tailscale, then restart your PC.)\r\n"
+        );
+        let _ = std::fs::write(p, body);
+    }
+}
+
+/// First-run setup when the exe is double-clicked from the friend's bundle (a
+/// config.json sits beside it). Copies into place, enables auto-start at logon,
+/// starts the agent, and shows the link — all without any script.
+fn self_install() {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let bundle_cfg = exe
+        .parent()
+        .map(|d| d.join("config.json"))
+        .unwrap_or_default();
+    if !bundle_cfg.exists() {
+        tray::alert(
+            "Window Share",
+            "Setup file is missing.\n\nUnzip the WHOLE folder first, then double-click window-share.exe again.",
+        );
+        return;
+    }
+
+    let dest_dir = config::data_dir();
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let dest_exe = dest_dir.join("window-share.exe");
+    if std::fs::copy(&exe, &dest_exe).is_err() {
+        tray::alert(
+            "Window Share",
+            "Couldn't finish setup (copy failed).\n\nTry moving this folder to your Desktop, then double-click window-share.exe again.",
+        );
+        return;
+    }
+    let _ = std::fs::copy(&bundle_cfg, dest_dir.join("config.json"));
+
+    // Auto-start at every logon (per-user, no admin needed).
+    let run_val = format!("\"{}\" agent", dest_exe.display());
+    let _ = Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "add", RUN_KEY, "/v", "WindowShare", "/t", "REG_SZ", "/d", &run_val, "/f",
+        ])
+        .status();
+
+    // Start it now, in the background.
+    let _ = Command::new(&dest_exe)
+        .arg("agent")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+
+    let url = config::load()
+        .map(|c| access_url(c.port, &c.token))
+        .unwrap_or_else(|| "YOUR-PC-IP".to_string());
+    write_desktop_link(&url);
+    tray::alert(
+        "Window Share — all set!",
+        &format!(
+            "Window Share is running, and it will start automatically every time you turn on your PC.\n\n\
+             Send this link to your friend:\n\n{url}\n\n\
+             It's also saved on your Desktop as \"Send this link to your friend\".\n\n\
+             (If the link shows YOUR-PC-IP, finish Tailscale then restart your PC.)"
+        ),
+    );
+}
+
+fn env_config() -> Option<config::Config> {
+    let token = std::env::var("WS_TOKEN").ok().filter(|t| !t.is_empty())?;
+    Some(config::Config {
+        token,
+        target_title: std::env::var("WS_TITLE").unwrap_or_default(),
+        port: std::env::var("WS_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(47900),
+    })
+}
+
+fn bundle_config_beside_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("config.json")))
+        .map(|p| p.exists())
+        .unwrap_or(false)
 }
 
 fn attach_console() {
@@ -195,36 +298,38 @@ fn url_mode() {
 }
 
 fn main() {
-    let mode = std::env::args().nth(1).unwrap_or_default();
-    if mode == "list" {
-        list_mode();
-        return;
-    }
-    if mode == "url" {
-        url_mode();
-        return;
-    }
-
-    // Config comes from the installer. For local testing, env vars stand in.
-    let cfg = config::load().unwrap_or_else(|| {
-        let token = std::env::var("WS_TOKEN").unwrap_or_default();
-        let target_title = std::env::var("WS_TITLE").unwrap_or_default();
-        let port = std::env::var("WS_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(47900);
-        config::Config {
-            token,
-            target_title,
-            port,
+    match std::env::args().nth(1).unwrap_or_default().as_str() {
+        "list" => {
+            list_mode();
+            return;
         }
-    });
-
-    if cfg.token.is_empty() {
-        // Nothing to do without a token; show a hint if a console is attached.
-        eprintln!("No config found. Build the installer on the inviter's PC first.");
-        return;
+        "url" => {
+            url_mode();
+            return;
+        }
+        "agent" => {
+            // Launched by auto-start (or explicitly): just run.
+            if let Some(cfg) = config::load().or_else(env_config) {
+                run_agent(cfg);
+            }
+            return;
+        }
+        _ => {}
     }
 
-    run_agent(cfg);
+    // Double-clicked with no arguments.
+    if let Some(cfg) = config::load() {
+        // Already installed on this PC.
+        run_agent(cfg);
+    } else if bundle_config_beside_exe() {
+        // The friend's bundle: set it up.
+        self_install();
+    } else if let Some(cfg) = env_config() {
+        run_agent(cfg); // local testing
+    } else {
+        tray::alert(
+            "Window Share",
+            "This copy isn't set up.\n\nAsk your friend for the Window Share zip, unzip it, and double-click window-share.exe inside it.",
+        );
+    }
 }
