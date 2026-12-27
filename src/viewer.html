@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>__LABEL__ — Window Share</title>
+<style>
+  :root { --bg:#0e1013; --panel:#16191e; --line:#262b33; --ink:#e7ebf0; --dim:#8b95a3; --live:#3ddc84; --warn:#f0b43c; --down:#e5574e; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif; overscroll-behavior:none; }
+  body { display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:12px; padding:9px 14px; background:var(--panel);
+    border-bottom:1px solid var(--line); flex:0 0 auto; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--down); box-shadow:0 0 0 0 rgba(0,0,0,0); transition:background .2s; }
+  .dot.live { background:var(--live); }
+  .dot.wait { background:var(--warn); }
+  .name { font-weight:600; font-size:14px; letter-spacing:.2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .status { color:var(--dim); font-size:12.5px; margin-left:auto; white-space:nowrap; }
+  main { flex:1 1 auto; display:flex; align-items:center; justify-content:center; padding:10px; min-height:0; }
+  canvas { max-width:100%; max-height:100%; background:#000; border:1px solid var(--line); border-radius:6px;
+    image-rendering:auto; cursor:crosshair; touch-action:none; outline:none; }
+  .hint { position:fixed; left:50%; bottom:14px; transform:translateX(-50%); background:rgba(22,25,30,.92);
+    border:1px solid var(--line); color:var(--dim); font-size:12px; padding:6px 11px; border-radius:20px; pointer-events:none;
+    opacity:0; transition:opacity .35s; }
+  .hint.show { opacity:1; }
+</style>
+</head>
+<body>
+  <header>
+    <span class="dot" id="dot"></span>
+    <span class="name" id="name">__LABEL__</span>
+    <span class="status" id="status">connecting…</span>
+  </header>
+  <main>
+    <canvas id="screen" width="960" height="600" tabindex="0"></canvas>
+  </main>
+  <div class="hint" id="hint">Click the window to control it</div>
+
+<script>
+(function () {
+  const canvas = document.getElementById("screen");
+  const ctx = canvas.getContext("2d", { alpha:false });
+  const dot = document.getElementById("dot");
+  const statusEl = document.getElementById("status");
+  const hintEl = document.getElementById("hint");
+  const key = new URLSearchParams(location.search).get("k") || "";
+
+  let ws = null, connected = false, gotFrame = false, retry = 0;
+  let lastFrameAt = 0;
+
+  function setStatus(txt, cls) {
+    statusEl.textContent = txt;
+    dot.className = "dot" + (cls ? " " + cls : "");
+  }
+  function flashHint(t) { hintEl.textContent = t; hintEl.classList.add("show"); clearTimeout(flashHint._t); flashHint._t = setTimeout(()=>hintEl.classList.remove("show"), 2200); }
+
+  function wsUrl() {
+    const p = location.protocol === "https:" ? "wss:" : "ws:";
+    return p + "//" + location.host + "/ws?k=" + encodeURIComponent(key);
+  }
+
+  function connect() {
+    setStatus(retry ? "reconnecting…" : "connecting…", "wait");
+    ws = new WebSocket(wsUrl());
+    ws.binaryType = "blob";
+    ws.onopen = () => { connected = true; retry = 0; setStatus("waiting for window…", "wait"); flashHint("Click the window to control it"); };
+    ws.onclose = () => { connected = false; gotFrame = false; setStatus("disconnected", ""); scheduleReconnect(); };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+    ws.onmessage = async (ev) => {
+      if (!(ev.data instanceof Blob)) return;
+      try {
+        const bmp = await createImageBitmap(ev.data);
+        const w = bmp.width, h = bmp.height;
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        gotFrame = true; lastFrameAt = performance.now();
+        setStatus(w + "×" + h + " · live", "live");
+      } catch (e) {}
+    };
+  }
+  function scheduleReconnect() { retry++; const wait = Math.min(500 * retry, 4000); setTimeout(connect, wait); }
+
+  // Watchdog: if frames stop (window closed on the host), show it.
+  setInterval(() => {
+    if (connected && gotFrame && performance.now() - lastFrameAt > 2500) setStatus("window not visible on host", "wait");
+  }, 1000);
+
+  function send(obj) { if (ws && connected && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+  // ---- Mouse -> normalized window coords ----
+  function norm(e) {
+    const r = canvas.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width;
+    const y = (e.clientY - r.top) / r.height;
+    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+  }
+  let lastMove = 0;
+  canvas.addEventListener("mousemove", (e) => {
+    const now = performance.now();
+    if (now - lastMove < 25) return; // ~40/s
+    lastMove = now;
+    const n = norm(e); send({ t:"m", x:n.x, y:n.y });
+  });
+  canvas.addEventListener("mousedown", (e) => {
+    e.preventDefault(); canvas.focus();
+    const n = norm(e); send({ t:"m", x:n.x, y:n.y });
+    send({ t:"f" }); // focus the window
+    send({ t:"d", b: e.button === 2 ? 2 : e.button === 1 ? 1 : 0 });
+  });
+  window.addEventListener("mouseup", (e) => { if (!connected) return; send({ t:"u", b: e.button === 2 ? 2 : e.button === 1 ? 1 : 0 }); });
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const d = e.deltaY > 0 ? -120 : 120;
+    send({ t:"w", d });
+  }, { passive:false });
+
+  // ---- Keyboard ----
+  const NAMED = {
+    Enter:13, Backspace:8, Tab:9, Escape:27, Delete:46, Insert:45,
+    ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40,
+    Home:36, End:35, PageUp:33, PageDown:34, Space:32, CapsLock:20,
+    ControlLeft:17, ControlRight:17, ShiftLeft:16, ShiftRight:16,
+    AltLeft:18, AltRight:18, MetaLeft:91, MetaRight:92,
+    F1:112,F2:113,F3:114,F4:115,F5:116,F6:117,F7:118,F8:119,F9:120,F10:121,F11:122,F12:123,
+  };
+  function vkFor(e) {
+    if (NAMED[e.code] != null) return NAMED[e.code];
+    if (/^Key[A-Z]$/.test(e.code)) return e.code.charCodeAt(3);
+    if (/^Digit[0-9]$/.test(e.code)) return e.code.charCodeAt(5);
+    if (/^Numpad[0-9]$/.test(e.code)) return 0x60 + e.code.charCodeAt(6) - 48;
+    return null;
+  }
+  const vkDown = new Set();
+  canvas.addEventListener("keydown", (e) => {
+    const mods = e.ctrlKey || e.altKey || e.metaKey;
+    if (e.key.length === 1 && !mods) {
+      // Printable, no shortcut: type the character.
+      for (const ch of e.key) send({ t:"c", u: ch.charCodeAt(0), down:true });
+      e.preventDefault();
+      return;
+    }
+    const vk = vkFor(e);
+    if (vk != null) { send({ t:"k", vk, down:true }); vkDown.add(vk); e.preventDefault(); }
+  });
+  canvas.addEventListener("keyup", (e) => {
+    const vk = vkFor(e);
+    if (vk != null && vkDown.has(vk)) { send({ t:"k", vk, down:false }); vkDown.delete(vk); e.preventDefault(); }
+  });
+  // Release any held keys if focus leaves (prevents stuck modifiers).
+  canvas.addEventListener("blur", () => { for (const vk of vkDown) send({ t:"k", vk, down:false }); vkDown.clear(); });
+
+  canvas.focus();
+  connect();
+})();
+</script>
+</body>
+</html>

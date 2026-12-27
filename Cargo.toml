@@ -1,0 +1,38 @@
+[package]
+name = "window-share"
+version = "1.0.0"
+edition = "2024"
+description = "Share one window of your PC so a trusted friend can see and control just that window from a browser. No account, no whole-screen exposure."
+license = "MIT"
+repository = "https://github.com/emburwastaken/window-share"
+publish = false
+
+[[bin]]
+name = "window-share"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tokio = { version = "1.55.0", features = ["full"] }
+futures-util = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+jpeg-encoder = "0.6.1"
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_System_Console",
+  "Win32_System_Threading",
+  "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
