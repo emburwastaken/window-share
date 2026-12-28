@@ -48,6 +48,27 @@ moment and refresh -- the private link takes a few seconds to
 warm up right after the code is made.)
 
 
+Handy extras (for the person connecting)
+----------------------------------------
+* GAME MODE: click "Game mode" (top-right) for fullscreen with
+  real mouse-look and held keys (WASD, etc.) -- made for playing
+  a game on your friend's PC. Press Esc to leave. If they share a
+  game, it offers this automatically.
+* SEND A FILE OR TEXT: click "Send", or just drag a file onto the
+  page. It lands on their PC (in a "Window Share" folder on their
+  Desktop) and, by default, pastes straight into the window --
+  handy for dropping a file or a prompt into an app.
+* The fps / ms readout at the top shows how smooth and fast the
+  connection is.
+
+Settings (for the person sharing)
+---------------------------------
+Click "Settings" for themes, video quality (raise it on a fast or
+same-network connection, lower it if it's choppy), where sent
+files are saved, and switches for whether your friend can control,
+send files, or only watch (view-only).
+
+
 Is this safe?
 -------------
 * Only the ONE window that's picked is ever shared.
