@@ -6,16 +6,23 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{FALSE, HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HWND, LPARAM, RECT, TRUE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP,
+    MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
     KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
@@ -47,6 +54,61 @@ pub fn init_dpi() {
 pub struct WinInfo {
     pub handle: isize,
     pub title: String,
+    pub kind: &'static str, // "game" or "app"
+}
+
+/// Executable file name (lowercased, no path) that owns a window.
+fn process_exe(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return String::new();
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 || len == 0 {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
+    }
+}
+
+// Popular games and apps, matched against the executable name or window title.
+const GAMES: &[&str] = &[
+    "fortnite", "minecraft", "javaw", "robloxplayer", "roblox", "valorant", "csgo", "cs2",
+    "league of legends", "leagueoflegends", "gta5", "grand theft", "eldenring", "elden ring",
+    "cyberpunk", "dota2", "overwatch", "r5apex", "apex legends", "rocketleague", "rocket league",
+    "terraria", "among us", "amongus", "geometrydash", "geometry dash", "bonelab", "boneworks",
+    "half-life", "halflife", "hello neighbor", "palworld", "helldivers", "dead by daylight",
+    "deadbydaylight", "phasmophobia", "stardew", "ark", "forza", "call of duty", "callofduty",
+    "warzone", "pubg", "genshin", "starfield", "baldur", "sekiro", "hades", "celeste", "valheim",
+    "factorio", "satisfactory", "skydive", "retilted", "minecraft dungeons",
+];
+const APPS: &[&str] = &[
+    "claude", "chrome", "msedge", "firefox", "brave", "waterfox", "opera", "discord", "vesktop",
+    "code.exe", "cursor", "steam", "obs", "spotify", "slack", "notepad", "explorer", "vlc", "gimp",
+    "photoshop", "blender", "unity", "unreal", "winword", "excel", "powerpnt", "outlook",
+    "telegram", "whatsapp", "zoom", "teams", "audacity", "blockbench", "libreoffice",
+];
+
+/// Best guess at whether a window is a game or a regular app, by exe/title.
+fn classify(exe: &str, title: &str) -> &'static str {
+    let t = title.to_lowercase();
+    if GAMES.iter().any(|g| exe.contains(g) || t.contains(g)) {
+        return "game";
+    }
+    if APPS.iter().any(|a| exe.contains(a) || t.contains(a)) {
+        return "app";
+    }
+    "app" // unknown → treat as an app; the viewer can still switch to Game mode
 }
 
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -77,9 +139,11 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
         if title.contains("window-share") {
             return TRUE;
         }
+        let kind = classify(&process_exe(hwnd), &title);
         list.push(WinInfo {
             handle: hwnd as isize,
             title,
+            kind,
         });
     }
     TRUE
@@ -375,6 +439,17 @@ pub fn mouse_wheel(delta: i32) {
     send_mouse(MOUSEEVENTF_WHEEL, 0, 0, delta);
 }
 
+/// Move the cursor by a relative delta — used for mouse-look / aiming in games,
+/// where the pointer is locked and the game reads motion, not an absolute position.
+pub fn mouse_move_rel(dx: i32, dy: i32) {
+    send_mouse(MOUSEEVENTF_MOVE, dx, dy, 0);
+}
+
+/// Keys that must carry the extended-key flag (arrows, nav cluster, right ctrl/alt…).
+fn is_extended(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x90 | 0xA3 | 0xA5)
+}
+
 fn send_key(vk: u16, scan: u16, flags: u32) {
     unsafe {
         let mut input: INPUT = std::mem::zeroed();
@@ -390,10 +465,16 @@ fn send_key(vk: u16, scan: u16, flags: u32) {
     }
 }
 
-/// Press/release a Windows virtual-key code (Enter, Tab, arrows, Ctrl, etc.).
+/// Press/release a Windows virtual-key code (Enter, Tab, arrows, WASD, Ctrl, etc.).
+/// Sends the scan code alongside the VK so games that read scan codes (most do) see
+/// the key — and the key stays held until release, so movement keys work.
 pub fn key_vk(vk: u16, down: bool) {
-    let flags = if down { 0 } else { KEYEVENTF_KEYUP };
-    send_key(vk, 0, flags);
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+    if is_extended(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    send_key(vk, scan, flags);
 }
 
 /// Type a Unicode code unit (one UTF-16 unit) as a keypress.
@@ -404,4 +485,75 @@ pub fn key_unicode(unit: u16, down: bool) {
     }
     send_key(0, unit, flags);
     let _ = KEYEVENTF_SCANCODE; // reserved for future scan-code path
+}
+
+// ---- clipboard + paste, for sending files/text into the shared window ----
+
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+
+unsafe fn set_clipboard(format: u32, data: &[u8]) -> bool {
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
+        GlobalUnlock(h);
+        // On success the system owns the handle; don't free it.
+        let ok = !SetClipboardData(format, h as *mut c_void).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Put text on the clipboard (so the controller can paste it into the window).
+pub fn clipboard_text(s: &str) {
+    let mut u: Vec<u16> = s.encode_utf16().collect();
+    u.push(0);
+    let bytes = unsafe { std::slice::from_raw_parts(u.as_ptr() as *const u8, u.len() * 2) };
+    unsafe {
+        set_clipboard(CF_UNICODETEXT, bytes);
+    }
+}
+
+/// Put a list of files on the clipboard as CF_HDROP, so a Ctrl+V pastes/attaches them
+/// in apps that accept pasted files (chat apps, file fields, Explorer, and many more).
+pub fn clipboard_files(paths: &[std::path::PathBuf]) {
+    use std::os::windows::ffi::OsStrExt;
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.as_os_str().encode_wide());
+        list.push(0);
+    }
+    list.push(0); // double-null terminates the list
+    let mut buf = vec![0u8; 20 + list.len() * 2];
+    buf[0..4].copy_from_slice(&20u32.to_le_bytes()); // DROPFILES.pFiles = offset to the list
+    buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // DROPFILES.fWide = 1 (wide chars)
+    let list_bytes = unsafe { std::slice::from_raw_parts(list.as_ptr() as *const u8, list.len() * 2) };
+    buf[20..].copy_from_slice(list_bytes);
+    unsafe {
+        set_clipboard(CF_HDROP, &buf);
+    }
+}
+
+/// Focus the shared window and send Ctrl+V, so whatever's on the clipboard drops in.
+pub fn paste(handle: isize) {
+    focus(handle);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    key_vk(0x11, true); // Ctrl down
+    key_vk(0x56, true); // V down
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    key_vk(0x56, false);
+    key_vk(0x11, false);
 }

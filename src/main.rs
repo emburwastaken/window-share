@@ -4,16 +4,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod server;
+mod settings;
 mod tunnel;
 mod ui;
 mod win;
 
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use jpeg_encoder::{ColorType, Encoder};
+use settings::Settings;
 use tokio::sync::watch;
 
 const PORT: u16 = 47900;
@@ -24,7 +26,9 @@ pub struct Shared {
     pub token: Arc<Mutex<String>>,
     pub target: Arc<AtomicI64>,
     pub label: Arc<Mutex<String>>,
+    pub kind: Arc<Mutex<String>>,
     pub viewers: Arc<AtomicUsize>,
+    pub settings: Arc<Mutex<Settings>>,
     pub port: u16,
 }
 
@@ -50,50 +54,99 @@ fn fit(rgb: Vec<u8>, w: u32, h: u32, max_w: u32) -> (Vec<u8>, u32, u32) {
     (out, nw, nh)
 }
 
+/// Cheap sampled hash of a frame, to skip re-encoding/sending an unchanged picture
+/// (big bandwidth + CPU win on anything static — menus, a paused game, reading).
+fn digest(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < b.len() {
+        h ^= b[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 97;
+    }
+    h ^ (b.len() as u64)
+}
+
 fn capture_loop(
     target: Arc<AtomicI64>,
     viewers: Arc<AtomicUsize>,
+    settings: Arc<Mutex<Settings>>,
     tx: watch::Sender<Arc<Vec<u8>>>,
 ) {
     let mut sent_blank = false;
+    let mut last_digest = 0u64;
+    let mut miss = 0u32;
     loop {
         if tx.is_closed() {
             break;
         }
         if viewers.load(Ordering::Relaxed) == 0 {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(300));
+            last_digest = 0;
             continue;
         }
+        let (fps, quality, max_w) = {
+            let s = settings.lock().unwrap();
+            (s.fps_cap.clamp(5, 240), s.quality.clamp(10, 95), s.max_width.clamp(480, 3840))
+        };
+        let frame_period = Duration::from_millis(1000 / fps as u64);
+        let started = Instant::now();
         let h = target.load(Ordering::Relaxed) as isize;
         match win::capture(h) {
             Some(f) => {
-                let (rgb, w, hh) = fit(f.rgb, f.w, f.h, 1680);
-                let mut buf = Vec::new();
-                if Encoder::new(&mut buf, 70)
-                    .encode(&rgb, w as u16, hh as u16, ColorType::Rgb)
-                    .is_ok()
-                {
-                    let _ = tx.send(Arc::new(buf));
-                    sent_blank = false;
+                miss = 0;
+                let (rgb, w, hh) = fit(f.rgb, f.w, f.h, max_w);
+                let d = digest(&rgb);
+                if d != last_digest {
+                    let mut buf = Vec::new();
+                    if Encoder::new(&mut buf, quality)
+                        .encode(&rgb, w as u16, hh as u16, ColorType::Rgb)
+                        .is_ok()
+                    {
+                        let _ = tx.send(Arc::new(buf));
+                        last_digest = d;
+                        sent_blank = false;
+                    }
                 }
             }
             None => {
-                if !sent_blank {
+                // Debounce: a single failed grab during a rapid redraw shouldn't flash the
+                // viewer's "not visible" overlay. Only blank after several misses in a row.
+                miss += 1;
+                if miss >= 8 && !sent_blank {
                     let _ = tx.send(Arc::new(Vec::new()));
                     sent_blank = true;
+                    last_digest = 0;
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(66)); // ~15 fps
+        // Pace to the target rate, counting the time capture + encode already took.
+        let elapsed = started.elapsed();
+        if elapsed < frame_period {
+            std::thread::sleep(frame_period - elapsed);
+        }
     }
 }
 
-fn serve(state: server::AppState, port: u16) {
+/// Grab a port up front so the tunnel and the server agree on one. Tries the normal port,
+/// then a small range if it's taken (another copy already running, etc.), then any free
+/// port as a last resort — so the app still works instead of silently failing to bind.
+fn bind_port() -> std::net::TcpListener {
+    for p in PORT..PORT + 15 {
+        if let Ok(l) = std::net::TcpListener::bind(("0.0.0.0", p)) {
+            return l;
+        }
+    }
+    std::net::TcpListener::bind(("0.0.0.0", 0)).expect("no free port")
+}
+
+fn serve(listener: std::net::TcpListener, state: server::AppState) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async move {
+        let _ = listener.set_nonblocking(true);
         let app = server::router(state);
-        if let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-            let _ = axum::serve(listener, app).await;
+        if let Ok(l) = tokio::net::TcpListener::from_std(listener) {
+            let _ = axum::serve(l, app).await;
         }
     });
 }
@@ -101,31 +154,40 @@ fn serve(state: server::AppState, port: u16) {
 fn main() {
     win::init_dpi();
 
+    let listener = bind_port();
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(PORT);
+
     let token = Arc::new(Mutex::new(String::new()));
     let target = Arc::new(AtomicI64::new(0));
     let label = Arc::new(Mutex::new(String::new()));
+    let kind = Arc::new(Mutex::new(String::new()));
     let viewers = Arc::new(AtomicUsize::new(0));
+    let settings = Arc::new(Mutex::new(settings::load()));
     let (tx, rx) = watch::channel(Arc::new(Vec::<u8>::new()));
 
     {
-        let (t, v) = (target.clone(), viewers.clone());
-        std::thread::spawn(move || capture_loop(t, v, tx));
+        let (t, v, s) = (target.clone(), viewers.clone(), settings.clone());
+        std::thread::spawn(move || capture_loop(t, v, s, tx));
     }
     let state = server::AppState {
         token: token.clone(),
         target: target.clone(),
         frames: rx,
         label: label.clone(),
+        kind: kind.clone(),
         viewers: viewers.clone(),
+        settings: settings.clone(),
     };
-    std::thread::spawn(move || serve(state, PORT));
+    std::thread::spawn(move || serve(listener, state));
 
     let shared = Shared {
         token,
         target,
         label,
+        kind,
         viewers,
-        port: PORT,
+        settings,
+        port,
     };
 
     // Dev/test only: WINDOW_SHARE_TEST=<title substring> auto-shares that window on
@@ -140,11 +202,12 @@ fn main() {
                 let tok = std::env::var("WINDOW_SHARE_TOKEN").unwrap_or_else(|_| "prooftoken".into());
                 *shared.token.lock().unwrap() = tok.clone();
                 *shared.label.lock().unwrap() = w.title.clone();
+                *shared.kind.lock().unwrap() = w.kind.to_string();
                 shared.target.store(w.handle as i64, Ordering::Relaxed);
-                println!("[test] sharing \"{}\" at http://localhost:{PORT}/?k={tok}", w.title);
+                println!("[test] sharing \"{}\" at http://localhost:{port}/?k={tok}", w.title);
                 if std::env::var("WINDOW_SHARE_TUNNEL").is_ok() {
                     let ts = Arc::new(Mutex::new(tunnel::TunnelState::Starting));
-                    if let Some(t) = tunnel::start(PORT, ts.clone()) {
+                    if let Some(t) = tunnel::start(port, ts.clone()) {
                         std::mem::forget(t); // keep the tunnel up for the process lifetime
                         let tok2 = tok.clone();
                         std::thread::spawn(move || {
@@ -176,6 +239,7 @@ fn main() {
         "Window Share",
         options,
         Box::new(move |cc| {
+            ui::set_theme(&shared.settings.lock().unwrap().theme.clone());
             ui::style(&cc.egui_ctx);
             Ok(Box::new(ui::App::new(shared)))
         }),

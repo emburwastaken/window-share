@@ -5,17 +5,20 @@
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use std::path::{Path, PathBuf};
+
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
+use crate::settings::Settings;
 use crate::win;
 
 #[derive(Clone)]
@@ -24,7 +27,9 @@ pub struct AppState {
     pub target: Arc<AtomicI64>,
     pub frames: watch::Receiver<Arc<Vec<u8>>>,
     pub label: Arc<Mutex<String>>,
+    pub kind: Arc<Mutex<String>>,
     pub viewers: Arc<AtomicUsize>,
+    pub settings: Arc<Mutex<Settings>>,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +52,19 @@ async fn index(State(state): State<AppState>, Query(q): Query<Key>) -> Response 
         return (StatusCode::FORBIDDEN, "This link needs its access code.").into_response();
     }
     let label = state.label.lock().unwrap().clone();
-    let page = VIEWER.replace("__LABEL__", &label);
+    let kind = state.kind.lock().unwrap().clone();
+    let (ctrl, files) = {
+        let s = state.settings.lock().unwrap();
+        (
+            if s.allow_control { "1" } else { "0" },
+            if s.allow_files { "1" } else { "0" },
+        )
+    };
+    let page = VIEWER
+        .replace("__LABEL__", &label)
+        .replace("__KIND__", &kind)
+        .replace("__CTRL__", ctrl)
+        .replace("__FILES__", files);
     ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
 }
 
@@ -79,6 +96,12 @@ struct InputMsg {
     u: u16,
     #[serde(default)]
     down: bool,
+    #[serde(default)]
+    dx: i32,
+    #[serde(default)]
+    dy: i32,
+    #[serde(default)]
+    id: u32,
 }
 
 fn apply_input(target: isize, m: &InputMsg) {
@@ -95,6 +118,7 @@ fn apply_input(target: isize, m: &InputMsg) {
                 win::mouse_move(sx, sy);
             }
         }
+        "rm" => win::mouse_move_rel(m.dx, m.dy),
         "d" => win::mouse_button(m.b, true),
         "u" => win::mouse_button(m.b, false),
         "w" => win::mouse_wheel(m.d),
@@ -119,7 +143,11 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     state.viewers.fetch_add(1, Ordering::Relaxed);
     let _guard = ViewerGuard(state.viewers.clone());
 
+    // Control channel so pong replies (latency pings) interleave with video frames.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
+
     let send_task = tokio::spawn(async move {
+        // Push the current frame immediately so a joining viewer isn't blank.
         {
             let cur = frames.borrow().clone();
             if !cur.is_empty() {
@@ -128,17 +156,33 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                     .await;
             }
         }
-        while frames.changed().await.is_ok() {
-            let cur = frames.borrow().clone();
-            if cur.is_empty() {
-                continue;
-            }
-            if sender
-                .send(Message::Binary(Bytes::from((*cur).clone())))
-                .await
-                .is_err()
-            {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                m = ctrl_rx.recv() => match m {
+                    Some(msg) => {
+                        if sender.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                changed = frames.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let cur = frames.borrow().clone();
+                    if cur.is_empty() {
+                        continue;
+                    }
+                    if sender
+                        .send(Message::Binary(Bytes::from((*cur).clone())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -146,17 +190,118 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     while let Some(Ok(msg)) = receiver.next().await {
         if let Message::Text(t) = msg {
             if let Ok(parsed) = serde_json::from_str::<InputMsg>(&t) {
-                apply_input(target.load(Ordering::Relaxed) as isize, &parsed);
+                if parsed.t == "ping" {
+                    let _ = ctrl_tx
+                        .send(Message::Text(format!("{{\"pong\":{}}}", parsed.id).into()))
+                        .await;
+                } else if state.settings.lock().unwrap().allow_control {
+                    apply_input(target.load(Ordering::Relaxed) as isize, &parsed);
+                }
             }
         }
     }
     send_task.abort();
 }
 
+// ---- file / text transfer: friend → this PC (saved to a folder, optionally pasted in) ----
+
+#[derive(Deserialize)]
+struct UploadQ {
+    k: Option<String>,
+    name: Option<String>,
+    paste: Option<u8>,
+}
+
+/// Keep only a safe file name — no path, no illegal characters.
+fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'))
+        .collect();
+    let t = cleaned.trim();
+    if t.is_empty() {
+        "file".into()
+    } else {
+        t.chars().take(150).collect()
+    }
+}
+
+/// A path in `dir` that doesn't overwrite an existing file (adds " (1)", " (2)", …).
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = Path::new(name).extension().and_then(|s| s.to_str());
+    for i in 1..10_000 {
+        let fname = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let cand = dir.join(fname);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    p
+}
+
+async fn upload(State(state): State<AppState>, Query(q): Query<UploadQ>, body: Bytes) -> Response {
+    if !ok_key(&state, &q.k) {
+        return (StatusCode::FORBIDDEN, "nope").into_response();
+    }
+    let (recv_dir, default_paste, allow_files) = {
+        let s = state.settings.lock().unwrap();
+        (s.recv_dir.clone(), s.paste_into_window, s.allow_files)
+    };
+    if !allow_files {
+        return (StatusCode::FORBIDDEN, "File sending is turned off.").into_response();
+    }
+    let name = safe_name(&q.name.unwrap_or_else(|| "file".into()));
+    let _ = std::fs::create_dir_all(&recv_dir);
+    let path = unique_path(&recv_dir, &name);
+    if std::fs::write(&path, &body).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save the file.").into_response();
+    }
+    let paste = q.paste.map(|v| v != 0).unwrap_or(default_paste);
+    if paste {
+        win::clipboard_files(&[path.clone()]);
+        win::paste(state.target.load(Ordering::Relaxed) as isize);
+    }
+    (StatusCode::OK, "ok").into_response()
+}
+
+async fn text(State(state): State<AppState>, Query(q): Query<UploadQ>, body: String) -> Response {
+    if !ok_key(&state, &q.k) {
+        return (StatusCode::FORBIDDEN, "nope").into_response();
+    }
+    let (default_paste, allow_files) = {
+        let s = state.settings.lock().unwrap();
+        (s.paste_into_window, s.allow_files)
+    };
+    if !allow_files {
+        return (StatusCode::FORBIDDEN, "Sending is turned off.").into_response();
+    }
+    win::clipboard_text(&body);
+    let paste = q.paste.map(|v| v != 0).unwrap_or(default_paste);
+    if paste {
+        win::paste(state.target.load(Ordering::Relaxed) as isize);
+    }
+    (StatusCode::OK, "ok").into_response()
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/ws", get(ws_upgrade))
+        .route("/upload", post(upload))
+        .route("/text", post(text))
         .route("/health", get(|| async { "ok" }))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024)) // allow up to 64 MB uploads
         .with_state(state)
 }
