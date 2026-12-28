@@ -60,6 +60,8 @@ Handy extras (for the person connecting)
   handy for dropping a file or a prompt into an app.
 * The fps / ms readout at the top shows how smooth and fast the
   connection is.
+* PHONE / TABLET: you can open the code on a phone too and tap/drag
+  to control -- handy in a pinch.
 
 Settings (for the person sharing)
 ---------------------------------
@@ -67,6 +69,12 @@ Click "Settings" for themes, video quality (raise it on a fast or
 same-network connection, lower it if it's choppy), where sent
 files are saved, and switches for whether your friend can control,
 send files, or only watch (view-only).
+
+While sharing you'll also see a "Pause" button -- it freezes your
+friend's view instantly (handy if something private pops up)
+without dropping the connection. Click "Resume" to carry on. And
+when your friend sends you a file or text, the app tells you right
+there.
 
 
 Is this safe?

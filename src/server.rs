@@ -29,6 +29,8 @@ pub struct AppState {
     pub label: Arc<Mutex<String>>,
     pub kind: Arc<Mutex<String>>,
     pub viewers: Arc<AtomicUsize>,
+    pub recv_count: Arc<AtomicUsize>,
+    pub last_recv: Arc<Mutex<String>>,
     pub settings: Arc<Mutex<Settings>>,
 }
 
@@ -268,6 +270,8 @@ async fn upload(State(state): State<AppState>, Query(q): Query<UploadQ>, body: B
     if std::fs::write(&path, &body).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Couldn't save the file.").into_response();
     }
+    state.recv_count.fetch_add(1, Ordering::Relaxed);
+    *state.last_recv.lock().unwrap() = name.clone();
     let paste = q.paste.map(|v| v != 0).unwrap_or(default_paste);
     if paste {
         win::clipboard_files(&[path.clone()]);
@@ -288,6 +292,8 @@ async fn text(State(state): State<AppState>, Query(q): Query<UploadQ>, body: Str
         return (StatusCode::FORBIDDEN, "Sending is turned off.").into_response();
     }
     win::clipboard_text(&body);
+    state.recv_count.fetch_add(1, Ordering::Relaxed);
+    *state.last_recv.lock().unwrap() = format!("text ({} chars)", body.chars().count());
     let paste = q.paste.map(|v| v != 0).unwrap_or(default_paste);
     if paste {
         win::paste(state.target.load(Ordering::Relaxed) as isize);

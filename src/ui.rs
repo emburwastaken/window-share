@@ -209,6 +209,9 @@ impl App {
         *self.shared.label.lock().unwrap() = w.title.clone();
         *self.shared.kind.lock().unwrap() = w.kind.to_string();
         self.shared.target.store(w.handle as i64, Ordering::Relaxed);
+        self.shared.paused.store(false, Ordering::Relaxed);
+        self.shared.recv_count.store(0, Ordering::Relaxed);
+        *self.shared.last_recv.lock().unwrap() = String::new();
         self.active_token = token;
         self.active_label = w.title.clone();
         self.copied = false;
@@ -223,6 +226,7 @@ impl App {
 
     fn stop_share(&mut self) {
         self.tunnel = None; // dropping kills cloudflared → the public link dies
+        self.shared.paused.store(false, Ordering::Relaxed);
         self.shared.target.store(0, Ordering::Relaxed);
         *self.shared.token.lock().unwrap() = String::new();
         self.screen = Screen::Home;
@@ -692,14 +696,36 @@ impl App {
 
         ui.add_space(22.0);
         let viewing = self.shared.viewers.load(Ordering::Relaxed) > 0;
-        if viewing {
+        let paused = self.shared.paused.load(Ordering::Relaxed);
+        if paused {
+            ui.colored_label(accent(), RichText::new("⏸ Paused — your friend's view is frozen").strong());
+        } else if viewing {
             ui.colored_label(good(), RichText::new("● Connected — your friend is viewing").strong());
         } else {
             ui.label(RichText::new("○ Waiting for your friend to connect…").color(muted()));
         }
 
-        ui.add_space(22.0);
+        // Notify when the friend has sent files/text.
+        let recv = self.shared.recv_count.load(Ordering::Relaxed);
+        if recv > 0 {
+            let last = self.shared.last_recv.lock().unwrap().clone();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("↓ Received {recv} from your friend — last: {}", truncate(&last, 32)))
+                    .small()
+                    .color(good()),
+            );
+            ui.label(RichText::new("Saved to your Window Share folder (Settings → Open folder).").small().color(muted()));
+        }
+
+        ui.add_space(18.0);
         let w = ui.available_width();
+        let pause_label = if paused { "▶  Resume sharing" } else { "⏸  Pause (freeze their view)" };
+        if ui.add_sized([w, 42.0], egui::Button::new(pause_label)).clicked() {
+            self.shared.paused.store(!paused, Ordering::Relaxed);
+        }
+
+        ui.add_space(10.0);
         if ui.add_sized([w, 42.0], egui::Button::new("Stop sharing")).clicked() {
             self.stop_share();
         }

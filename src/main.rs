@@ -9,7 +9,7 @@ mod tunnel;
 mod ui;
 mod win;
 
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ pub struct Shared {
     pub label: Arc<Mutex<String>>,
     pub kind: Arc<Mutex<String>>,
     pub viewers: Arc<AtomicUsize>,
+    pub paused: Arc<AtomicBool>,
+    pub recv_count: Arc<AtomicUsize>,
+    pub last_recv: Arc<Mutex<String>>,
     pub settings: Arc<Mutex<Settings>>,
     pub port: u16,
 }
@@ -70,10 +73,12 @@ fn digest(b: &[u8]) -> u64 {
 fn capture_loop(
     target: Arc<AtomicI64>,
     viewers: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
     settings: Arc<Mutex<Settings>>,
     tx: watch::Sender<Arc<Vec<u8>>>,
 ) {
     let mut sent_blank = false;
+    let mut sent_pause = false;
     let mut last_digest = 0u64;
     let mut miss = 0u32;
     loop {
@@ -85,6 +90,17 @@ fn capture_loop(
             last_digest = 0;
             continue;
         }
+        if paused.load(Ordering::Relaxed) {
+            // Freeze the friend's view: send a 1-byte "paused" marker once, keep the link.
+            if !sent_pause {
+                let _ = tx.send(Arc::new(vec![0u8]));
+                sent_pause = true;
+                last_digest = 0;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+        sent_pause = false;
         let (fps, quality, max_w) = {
             let s = settings.lock().unwrap();
             (s.fps_cap.clamp(5, 240), s.quality.clamp(10, 95), s.max_width.clamp(480, 3840))
@@ -162,12 +178,15 @@ fn main() {
     let label = Arc::new(Mutex::new(String::new()));
     let kind = Arc::new(Mutex::new(String::new()));
     let viewers = Arc::new(AtomicUsize::new(0));
+    let paused = Arc::new(AtomicBool::new(false));
+    let recv_count = Arc::new(AtomicUsize::new(0));
+    let last_recv = Arc::new(Mutex::new(String::new()));
     let settings = Arc::new(Mutex::new(settings::load()));
     let (tx, rx) = watch::channel(Arc::new(Vec::<u8>::new()));
 
     {
-        let (t, v, s) = (target.clone(), viewers.clone(), settings.clone());
-        std::thread::spawn(move || capture_loop(t, v, s, tx));
+        let (t, v, p, s) = (target.clone(), viewers.clone(), paused.clone(), settings.clone());
+        std::thread::spawn(move || capture_loop(t, v, p, s, tx));
     }
     let state = server::AppState {
         token: token.clone(),
@@ -176,6 +195,8 @@ fn main() {
         label: label.clone(),
         kind: kind.clone(),
         viewers: viewers.clone(),
+        recv_count: recv_count.clone(),
+        last_recv: last_recv.clone(),
         settings: settings.clone(),
     };
     std::thread::spawn(move || serve(listener, state));
@@ -186,6 +207,9 @@ fn main() {
         label,
         kind,
         viewers,
+        paused,
+        recv_count,
+        last_recv,
         settings,
         port,
     };
