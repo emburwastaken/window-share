@@ -1,44 +1,45 @@
 # Window Share
 
-**Share one window of your PC so a trusted friend can see and control just that window — from their browser.**
+**Share one window of your PC so a trusted friend can see and control just that window — and nothing else.**
 
 Not your whole screen. Not your files. Not the rest of your desktop. One window.
 
-It runs as a tiny background helper with a system-tray icon, starts with Windows, and streams the chosen window over a private connection. Your friend opens a link and sees it live — and can click and type inside it. Open source, no account, no cloud service in the middle.
+Open the app, click **Share a window**, pick one, and send the code it shows. Your friend pastes that code and sees the window live in their browser — and can click and type inside it. No account, no network setup, no scripts. The private connection is made for you.
 
 ---
 
 ## Why this exists
 
-Screen-sharing tools (Zoom, TeamViewer, …) share your *whole screen* or need accounts and sign-ups. This shares exactly **one window** and nothing else, which is the right amount of access when a friend just needs to help with one app. It's also always-on: set it up once, and the window is reachable whenever the PC is on — even if the other person boots up first.
+Screen-sharing tools (Zoom, TeamViewer, …) share your *whole screen* or need accounts and sign-ups. This shares exactly **one window** and nothing else — the right amount of access when a friend just needs to help with one app. It's open source, and the connection is a private link that only works for whoever holds the code.
 
 ## How it works
 
 ```
-  friend's PC                                   your PC (browser)
-  ┌───────────────────────────┐                 ┌────────────────────┐
-  │ window-share.exe (agent)  │                 │                    │
-  │  • finds the chosen window│   Tailscale     │  http://<ip>:47900 │
-  │  • streams it as JPEG  ───┼───(private)────► │  live view + click │
-  │  • injects your clicks ◄──┼─────────────────┼──  & keyboard      │
-  │  • tray icon = on/off     │                 │                    │
-  └───────────────────────────┘                 └────────────────────┘
+   sharer's PC                                    friend's PC (browser)
+  ┌────────────────────────────┐                 ┌──────────────────────┐
+  │ Window Share (the app)     │   Cloudflare    │  the code link       │
+  │  • captures the one window │   quick tunnel  │  live view + click   │
+  │  • streams it as JPEG   ───┼───(private)────► │   & keyboard         │
+  │  • injects clicks/keys  ◄──┼─────────────────┼──                    │
+  └────────────────────────────┘                 └──────────────────────┘
 ```
 
-- **Capture** uses `PrintWindow`, so it grabs the window's *own* content — it works even when the window is behind other windows (including Chromium/Electron apps like VS Code and Discord).
-- **Input** is injected only into that window, and the on-screen pointer is clamped to the window's rectangle, so a viewer can't wander onto the rest of the desktop.
-- **Transport** is [Tailscale](https://tailscale.com) — a free, private, peer-to-peer link between the two machines. The agent binds to all interfaces, so any transport that reaches the port works; Tailscale is recommended because its address is stable across reboots.
-- **Access** is gated by a random key baked into the link. No key, no connection.
+- **Pick-and-share.** A real window lists your open windows; you choose exactly one. Only that window's pixels are ever captured — it works for Chromium/Electron apps (Claude, VS Code, Discord) too.
+- **Zero setup.** The app runs a bundled [cloudflared](https://github.com/cloudflare/cloudflared) quick tunnel, so the two PCs connect with no account and no Tailscale/port-forwarding on either side.
+- **Input** goes only into that window, and the pointer is clamped to its rectangle, so a viewer can't wander onto the rest of the desktop.
+- **Access** is gated by a random key in the code. No code, no connection. A fresh key is generated every time you start sharing and discarded when you stop.
 
-## Two sides
+## Use it
 
-**You (viewer/controller):** build an installer for your friend, then open the link they send back.
+Both people run the **same app**. One shares, the other connects.
 
-**Your friend (sharer):** installs Tailscale once, double-clicks `install.bat`, sends you the link. After that it's automatic on every boot.
+**To share a window:** Share a window → pick it → **Copy code** → send the code to your friend. Leave the app open while they're connected; **Stop sharing** ends it.
 
-## Quick start
+**To connect to a friend's window:** Connect to a friend → paste their code → **Connect**. It opens in your browser, where you can click and type in their window.
 
-### 1. Build the binary
+> The tunnel takes a few seconds to warm up right after a code is made. If the first open shows a Cloudflare error, wait a moment and refresh.
+
+## Build from source
 
 Requires [Rust](https://rustup.rs) on Windows.
 
@@ -46,59 +47,26 @@ Requires [Rust](https://rustup.rs) on Windows.
 cargo build --release
 ```
 
-The binary is `target/release/window-share.exe`.
-
-### 2. Make your friend's bundle
-
-```powershell
-# copy the exe next to the scripts, then:
-.\dist\build-for-friend.ps1
-```
-
-It asks which app your friend should share (e.g. `Code`), bakes a private key, and drops `WindowShare-for-friend.zip` on your Desktop. Send that to your friend.
-
-### 3. Your friend installs it
-
-They unzip, read `READ ME FIRST.txt`, set up Tailscale once, and **double-click `window-share.exe`**. It installs itself (copies into place, enables auto-start at logon, starts in the tray — no script to run) and shows a link like:
+Put [`cloudflared.exe`](https://github.com/cloudflare/cloudflared/releases/latest) in the same folder as `target/release/window-share.exe` (the release download already bundles it). Then just run the exe.
 
 ```
-http://100.x.y.z:47900/?k=<key>
+window-share           open the app (default)
+window-share list      print shareable window titles (debug)
 ```
-
-They send you that link. Open it in any browser — you're in.
-
-## Commands
-
-```
-window-share agent     run the background agent (reads %LOCALAPPDATA%\WindowShare\config.json)
-window-share url       print the link to share (Tailscale IP + key)
-window-share list      list shareable window titles
-```
-
-## Config
-
-`%LOCALAPPDATA%\WindowShare\config.json`:
-
-```json
-{ "token": "…", "target": "Code", "port": 47900 }
-```
-
-`target` is matched against window titles (case-insensitive substring), so the share reconnects whenever that app is open — even after the app, or the whole PC, restarts.
 
 ## Privacy & safety
 
-- Only the one configured window is ever captured. Nothing else on the machine is read or shared.
-- The sharer always sees the tray icon and can **Quit (stop sharing)** or run `uninstall.bat` at any time. It is never hidden.
-- The connection is a direct, private link between the two PCs. There is no server collecting anything.
+- Only the one window you pick is ever captured. Nothing else on the machine is read or shared.
 - No passwords, cookies, tokens, or files are transmitted — just pixels of the window, and the clicks/keystrokes sent back to it.
+- The link only works for whoever has the code, and only while you're sharing. There is no always-on background service and no server collecting anything.
 
-Only install a build you trust, from someone you trust. This grants real control of one window; treat the link like a key.
+Only share with, and connect to, someone you trust. This grants real control of one window; treat the code like a key.
 
 ## Limitations
 
 - Windows only (uses the Win32 capture/input APIs).
-- Minimized windows can't be captured until restored (the viewer shows "window not visible").
-- The two PCs must be on the same Tailscale network (or otherwise able to reach the port).
+- Minimized windows can't be captured until restored.
+- Quick tunnels run over Cloudflare's free edge; fine for two friends, not meant for heavy/continuous production use.
 
 ## License
 

@@ -1,7 +1,9 @@
-// HTTP + WebSocket server. Serves the viewer page and streams JPEG frames of the
-// shared window; receives mouse/keyboard events and injects them into that window.
+// The "share" server: serves the live view of the shared window and injects the
+// viewer's clicks/keystrokes into it. It only ever exposes the view + input over a
+// random key, so it's safe to put behind a public tunnel. The app's own controls are
+// NOT here — they live in-process in the GUI, never on the network.
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -18,10 +20,10 @@ use crate::win;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub token: Arc<String>,
+    pub token: Arc<Mutex<String>>,
     pub target: Arc<AtomicI64>,
     pub frames: watch::Receiver<Arc<Vec<u8>>>,
-    pub label: Arc<String>,
+    pub label: Arc<Mutex<String>>,
     pub viewers: Arc<AtomicUsize>,
 }
 
@@ -31,8 +33,9 @@ pub struct Key {
 }
 
 fn ok_key(state: &AppState, k: &Option<String>) -> bool {
+    let want = state.token.lock().unwrap();
     match k {
-        Some(v) => v.as_bytes() == state.token.as_bytes(),
+        Some(v) => !want.is_empty() && v.as_bytes() == want.as_bytes(),
         None => false,
     }
 }
@@ -41,14 +44,11 @@ const VIEWER: &str = include_str!("viewer.html");
 
 async fn index(State(state): State<AppState>, Query(q): Query<Key>) -> Response {
     if !ok_key(&state, &q.k) {
-        return (StatusCode::FORBIDDEN, "Access key required.").into_response();
+        return (StatusCode::FORBIDDEN, "This link needs its access code.").into_response();
     }
-    let page = VIEWER.replace("__LABEL__", &state.label);
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Html(page),
-    )
-        .into_response()
+    let label = state.label.lock().unwrap().clone();
+    let page = VIEWER.replace("__LABEL__", &label);
+    ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
 }
 
 async fn ws_upgrade(
@@ -88,8 +88,6 @@ fn apply_input(target: isize, m: &InputMsg) {
     match m.t.as_str() {
         "m" => {
             if let Some((x, y, w, h)) = win::target_rect(target) {
-                // Clamp normalized coords into [0,1] so the cursor can never
-                // leave the shared window's rectangle.
                 let nx = m.x.clamp(0.0, 1.0);
                 let ny = m.y.clamp(0.0, 1.0);
                 let sx = x + (nx * (w as f64 - 1.0)).round() as i32;
@@ -107,21 +105,27 @@ fn apply_input(target: isize, m: &InputMsg) {
     }
 }
 
+struct ViewerGuard(Arc<AtomicUsize>);
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn handle_ws(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut frames = state.frames.clone();
     let target = state.target.clone();
     state.viewers.fetch_add(1, Ordering::Relaxed);
-    let viewers = state.viewers.clone();
-    let _guard = ViewerGuard(viewers);
+    let _guard = ViewerGuard(state.viewers.clone());
 
-    // Outgoing: push the newest JPEG frame whenever it changes.
     let send_task = tokio::spawn(async move {
-        // Send the current frame immediately, then on every change.
         {
             let cur = frames.borrow().clone();
             if !cur.is_empty() {
-                let _ = sender.send(Message::Binary(Bytes::from((*cur).clone()))).await;
+                let _ = sender
+                    .send(Message::Binary(Bytes::from((*cur).clone())))
+                    .await;
             }
         }
         while frames.changed().await.is_ok() {
@@ -139,23 +143,14 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    // Incoming: input events.
     while let Some(Ok(msg)) = receiver.next().await {
         if let Message::Text(t) = msg {
             if let Ok(parsed) = serde_json::from_str::<InputMsg>(&t) {
-                let tgt = target.load(Ordering::Relaxed) as isize;
-                apply_input(tgt, &parsed);
+                apply_input(target.load(Ordering::Relaxed) as isize, &parsed);
             }
         }
     }
     send_task.abort();
-}
-
-struct ViewerGuard(Arc<AtomicUsize>);
-impl Drop for ViewerGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 pub fn router(state: AppState) -> Router {

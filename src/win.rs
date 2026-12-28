@@ -90,27 +90,6 @@ pub fn list_windows() -> Vec<WinInfo> {
     list
 }
 
-/// Find a visible window whose title contains `needle` (case-insensitive).
-/// Lets the agent re-acquire the target whenever that app is (re)opened.
-pub fn find_by_title(needle: &str) -> Option<(isize, String)> {
-    if needle.trim().is_empty() {
-        return None;
-    }
-    let n = needle.to_lowercase();
-    list_windows()
-        .into_iter()
-        .find(|w| w.title.to_lowercase().contains(&n))
-        .map(|w| (w.handle, w.title))
-}
-
-/// Is this handle still a live, non-minimised window?
-pub fn is_alive(handle: isize) -> bool {
-    if handle == 0 {
-        return false;
-    }
-    window_rect(handle as HWND).is_some()
-}
-
 /// On-screen rectangle of the window as (x, y, w, h). Capture and input mapping both
 /// use this one rectangle, so what the viewer clicks lines up with the pixels shown.
 fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {

@@ -4,62 +4,56 @@
 
 What this is
 ------------
-A tiny helper that lets ONE friend see and control a single
-window on your PC -- for example your Claude app. It does NOT
-show your whole screen, your files, or anything else. Only the
-one window it was set up for.
+A small app that lets you and ONE friend share a single window
+-- for example the Claude app. One person shares a window; the
+other sees it and can click and type in it. It does NOT show your
+whole screen, your files, or anything else. Just the one window
+you pick.
 
-It runs quietly in the background (a small icon near your clock)
-and starts with Windows, so your friend can reach that window
-whenever your PC is on. You can stop it any time (see bottom).
-
-
-You only do TWO things, once
-----------------------------
-
-STEP 1 -- Install Tailscale (this is how the two PCs find each
-          other, safely and privately). It's free.
-
-   * Go to:  https://tailscale.com/download
-   * Install it, open it, and SIGN IN.
-   * IMPORTANT: sign in the way your friend told you -- either
-     with the SAME login they gave you, or by accepting the
-     invite they sent. This puts both PCs on the same private
-     network. (Nothing else uses it; it just links the two PCs.)
+No account. No Tailscale. No setup. The connection is made for
+you automatically.
 
 
-STEP 2 -- Double-click  window-share.exe  (in this folder).
+How to start it
+---------------
+1. Unzip this folder somewhere (keep BOTH files together --
+   window-share.exe and cloudflared.exe must stay side by side).
 
+2. Double-click  window-share.exe.
    * A blue "Windows protected your PC" box may appear. That's
-     just because this is a brand-new file, not anything wrong.
-     Click  "More info"  ->  "Run anyway".
-   * It sets everything up by itself and shows you a LINK.
-   * A file called "Send this link to your friend" also appears
-     on your Desktop. Send that link to your friend. Done!
-
-From now on it starts by itself every time you turn on your PC.
-(No installer, no setup -- just that one double-click, once.)
+     only because the file is new, not anything wrong. Click
+     "More info"  ->  "Run anyway".
 
 
-How do I know it's running?
----------------------------
-Look near the clock (bottom-right). There's a small icon.
-Right-click it to see "Sharing: Claude", to show the link
-again, to Quit, or to Turn it off for good.
+To let your friend into a window (you share)
+--------------------------------------------
+1. Click  "Share a window".
+2. Pick the window you want them in (for example Claude).
+3. A CODE appears. Click "Copy code" and send it to your friend
+   (message, email, whatever's easy).
+4. Leave the app open while they're connected. That's it --
+   when they open the code they can see and control just that
+   window. "Stop sharing" ends it any time.
 
 
-How do I stop it?
------------------
-Right-click the tray icon near the clock, then choose:
-  * "Quit" -- stops now (starts again next time you log in), or
-  * "Turn off (stop and don't restart)" -- stops it for good.
+To open a window your friend is sharing (you connect)
+-----------------------------------------------------
+1. Click  "Connect to a friend".
+2. Paste the code they sent you.
+3. Click "Connect". Their window opens in your normal browser,
+   where you can click and type in it.
+
+(If it shows a Cloudflare error the first few seconds, wait a
+moment and refresh -- the private link takes a few seconds to
+warm up right after the code is made.)
 
 
 Is this safe?
 -------------
-* It only ever shares the ONE window it was set up for.
-* It never sends your files, passwords, or the rest of your screen.
-* It's open source -- the code is public and anyone can read it.
-* The connection is private, directly between your two PCs.
+* Only the ONE window that's picked is ever shared.
+* Your files, passwords, and the rest of your screen are never
+  sent.
+* The link is private -- it only works for whoever has the code.
+* It's open source: the code is public and anyone can read it.
 
 Questions? Ask the friend who sent you this.
