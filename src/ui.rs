@@ -502,8 +502,22 @@ impl App {
             changed |= ui.add(egui::Slider::new(&mut s.fps_cap, 15..=120).text("max fps")).changed();
             changed |= ui.add(egui::Slider::new(&mut s.quality, 25..=90).text("quality")).changed();
             changed |= ui.add(egui::Slider::new(&mut s.max_width, 720..=2560).text("max width")).changed();
+            changed |= ui
+                .checkbox(&mut s.auto_quality, "Auto-adjust quality to the connection speed")
+                .changed();
             ui.label(
                 RichText::new("Lower these if the link is slow; raise them on a fast or same-network connection.")
+                    .small()
+                    .color(muted()),
+            );
+            ui.add_space(16.0);
+
+            ui.label(RichText::new("Sound").strong());
+            changed |= ui
+                .checkbox(&mut s.share_audio, "Send this PC's sound to your friend")
+                .changed();
+            ui.label(
+                RichText::new("Your friend turns sound on from their side. It's this PC's whole audio.")
                     .small()
                     .color(muted()),
             );

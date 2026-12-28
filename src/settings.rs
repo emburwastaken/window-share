@@ -15,6 +15,8 @@ pub struct Settings {
     pub recv_dir: PathBuf,      // where received files are saved
     pub allow_control: bool,    // friend may click/type (off = view-only)
     pub allow_files: bool,      // friend may send files/text
+    pub share_audio: bool,      // stream this PC's sound to the friend
+    pub auto_quality: bool,     // auto-lower resolution/quality on a slow link
     pub theme: String,          // one of THEMES below
     pub seen_onboarding: bool,
 }
@@ -29,6 +31,8 @@ impl Default for Settings {
             recv_dir: default_recv_dir(),
             allow_control: true,
             allow_files: true,
+            share_audio: true,
+            auto_quality: true,
             theme: "Midnight".into(),
             seen_onboarding: false,
         }

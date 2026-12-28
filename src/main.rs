@@ -3,20 +3,21 @@
 // no Tailscale, no config, no scripts. One window only; never your whole screen.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod server;
 mod settings;
 mod tunnel;
 mod ui;
 mod win;
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use jpeg_encoder::{ColorType, Encoder};
 use settings::Settings;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 const PORT: u16 = 47900;
 
@@ -74,6 +75,7 @@ fn capture_loop(
     target: Arc<AtomicI64>,
     viewers: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
+    dyn_level: Arc<AtomicU32>,
     settings: Arc<Mutex<Settings>>,
     tx: watch::Sender<Arc<Vec<u8>>>,
 ) {
@@ -101,21 +103,38 @@ fn capture_loop(
             continue;
         }
         sent_pause = false;
-        let (fps, quality, max_w) = {
+        let (fps, quality, max_w, auto) = {
             let s = settings.lock().unwrap();
-            (s.fps_cap.clamp(5, 240), s.quality.clamp(10, 95), s.max_width.clamp(480, 3840))
+            (
+                s.fps_cap.clamp(5, 240),
+                s.quality.clamp(10, 95),
+                s.max_width.clamp(480, 3840),
+                s.auto_quality,
+            )
         };
+        // Adaptive quality: when the viewer reports it can't keep up (set by the server
+        // from the viewer's stat reports), step the width and JPEG quality down, bounded
+        // by the user's own settings as the ceiling. Level 0 = full, 3 = thriftiest.
+        let level = if auto { dyn_level.load(Ordering::Relaxed).min(3) } else { 0 };
+        let (wmul, qsub) = match level {
+            0 => (100u32, 0i32),
+            1 => (85, 8),
+            2 => (70, 16),
+            _ => (55, 24),
+        };
+        let eff_w = ((max_w * wmul / 100).max(480)).min(max_w);
+        let eff_q = (quality as i32 - qsub).clamp(20, quality as i32) as u8;
         let frame_period = Duration::from_millis(1000 / fps as u64);
         let started = Instant::now();
         let h = target.load(Ordering::Relaxed) as isize;
         match win::capture(h) {
             Some(f) => {
                 miss = 0;
-                let (rgb, w, hh) = fit(f.rgb, f.w, f.h, max_w);
+                let (rgb, w, hh) = fit(f.rgb, f.w, f.h, eff_w);
                 let d = digest(&rgb);
                 if d != last_digest {
                     let mut buf = Vec::new();
-                    if Encoder::new(&mut buf, quality)
+                    if Encoder::new(&mut buf, eff_q)
                         .encode(&rgb, w as u16, hh as u16, ColorType::Rgb)
                         .is_ok()
                     {
@@ -181,22 +200,33 @@ fn main() {
     let paused = Arc::new(AtomicBool::new(false));
     let recv_count = Arc::new(AtomicUsize::new(0));
     let last_recv = Arc::new(Mutex::new(String::new()));
+    let dyn_level = Arc::new(AtomicU32::new(0));
     let settings = Arc::new(Mutex::new(settings::load()));
     let (tx, rx) = watch::channel(Arc::new(Vec::<u8>::new()));
+    // Audio (system-sound loopback) rides its own broadcast channel: each viewer subscribes.
+    let (audio_tx, _audio_rx0) = broadcast::channel::<Arc<Vec<u8>>>(64);
 
     {
-        let (t, v, p, s) = (target.clone(), viewers.clone(), paused.clone(), settings.clone());
-        std::thread::spawn(move || capture_loop(t, v, p, s, tx));
+        let (t, v, p, d, s) =
+            (target.clone(), viewers.clone(), paused.clone(), dyn_level.clone(), settings.clone());
+        std::thread::spawn(move || capture_loop(t, v, p, d, s, tx));
+    }
+    {
+        let (s, v, t, atx) =
+            (settings.clone(), viewers.clone(), target.clone(), audio_tx.clone());
+        std::thread::spawn(move || audio::audio_loop(s, v, t, atx));
     }
     let state = server::AppState {
         token: token.clone(),
         target: target.clone(),
         frames: rx,
+        audio: audio_tx,
         label: label.clone(),
         kind: kind.clone(),
         viewers: viewers.clone(),
         recv_count: recv_count.clone(),
         last_recv: last_recv.clone(),
+        dyn_level: dyn_level.clone(),
         settings: settings.clone(),
     };
     std::thread::spawn(move || serve(listener, state));

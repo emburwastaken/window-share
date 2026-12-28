@@ -2,7 +2,7 @@
 // viewer's clicks/keystrokes into it. It only ever exposes the view + input over a
 // random key, so it's safe to put behind a public tunnel. The app's own controls are
 // NOT here — they live in-process in the GUI, never on the network.
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::settings::Settings;
 use crate::win;
@@ -26,11 +26,13 @@ pub struct AppState {
     pub token: Arc<Mutex<String>>,
     pub target: Arc<AtomicI64>,
     pub frames: watch::Receiver<Arc<Vec<u8>>>,
+    pub audio: broadcast::Sender<Arc<Vec<u8>>>,
     pub label: Arc<Mutex<String>>,
     pub kind: Arc<Mutex<String>>,
     pub viewers: Arc<AtomicUsize>,
     pub recv_count: Arc<AtomicUsize>,
     pub last_recv: Arc<Mutex<String>>,
+    pub dyn_level: Arc<AtomicU32>,
     pub settings: Arc<Mutex<Settings>>,
 }
 
@@ -55,18 +57,20 @@ async fn index(State(state): State<AppState>, Query(q): Query<Key>) -> Response 
     }
     let label = state.label.lock().unwrap().clone();
     let kind = state.kind.lock().unwrap().clone();
-    let (ctrl, files) = {
+    let (ctrl, files, audio) = {
         let s = state.settings.lock().unwrap();
         (
             if s.allow_control { "1" } else { "0" },
             if s.allow_files { "1" } else { "0" },
+            if s.share_audio { "1" } else { "0" },
         )
     };
     let page = VIEWER
         .replace("__LABEL__", &label)
         .replace("__KIND__", &kind)
         .replace("__CTRL__", ctrl)
-        .replace("__FILES__", files);
+        .replace("__FILES__", files)
+        .replace("__AUDIO__", audio);
     ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
 }
 
@@ -104,6 +108,8 @@ struct InputMsg {
     dy: i32,
     #[serde(default)]
     id: u32,
+    #[serde(default)]
+    fps: u32,
 }
 
 fn apply_input(target: isize, m: &InputMsg) {
@@ -189,19 +195,103 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
         }
     });
 
+    // Adaptive-quality bookkeeping: count how many stat reports in a row say the viewer
+    // is struggling (slow) or has headroom (good), with hysteresis so it doesn't flap.
+    let mut slow = 0u32;
+    let mut good = 0u32;
     while let Some(Ok(msg)) = receiver.next().await {
         if let Message::Text(t) = msg {
             if let Ok(parsed) = serde_json::from_str::<InputMsg>(&t) {
-                if parsed.t == "ping" {
-                    let _ = ctrl_tx
-                        .send(Message::Text(format!("{{\"pong\":{}}}", parsed.id).into()))
-                        .await;
-                } else if state.settings.lock().unwrap().allow_control {
-                    apply_input(target.load(Ordering::Relaxed) as isize, &parsed);
+                match parsed.t.as_str() {
+                    "ping" => {
+                        let _ = ctrl_tx
+                            .send(Message::Text(format!("{{\"pong\":{}}}", parsed.id).into()))
+                            .await;
+                    }
+                    "stat" => {
+                        // The viewer only sends these while frames are actually flowing, so a
+                        // low number means a congested link, not just a still screen.
+                        let (auto, cap) = {
+                            let s = state.settings.lock().unwrap();
+                            (s.auto_quality, s.fps_cap.clamp(5, 240) as u32)
+                        };
+                        if !auto {
+                            state.dyn_level.store(0, Ordering::Relaxed);
+                        } else {
+                            let rep = parsed.fps;
+                            if rep * 100 < cap * 60 {
+                                slow += 1;
+                                good = 0;
+                            } else if rep * 100 >= cap * 85 {
+                                good += 1;
+                                slow = 0;
+                            } else {
+                                slow = 0;
+                                good = 0;
+                            }
+                            let lvl = state.dyn_level.load(Ordering::Relaxed);
+                            if slow >= 3 && lvl < 3 {
+                                state.dyn_level.store(lvl + 1, Ordering::Relaxed);
+                                slow = 0;
+                            } else if good >= 4 && lvl > 0 {
+                                state.dyn_level.store(lvl - 1, Ordering::Relaxed);
+                                good = 0;
+                            }
+                        }
+                    }
+                    _ => {
+                        if state.settings.lock().unwrap().allow_control {
+                            apply_input(target.load(Ordering::Relaxed) as isize, &parsed);
+                        }
+                    }
                 }
             }
         }
     }
+    send_task.abort();
+}
+
+// ---- audio: system sound (WASAPI loopback) streamed to the viewer as 16-bit PCM ----
+
+async fn audio_ws(
+    State(state): State<AppState>,
+    Query(q): Query<Key>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !ok_key(&state, &q.k) {
+        return (StatusCode::FORBIDDEN, "nope").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_audio(socket, state))
+}
+
+async fn handle_audio(socket: WebSocket, state: AppState) {
+    let (mut sender, mut receiver) = socket.split();
+    // Tell the viewer the PCM format up front (and again on every reconnect).
+    let hello = format!("{{\"rate\":{},\"ch\":{}}}", crate::audio::AUDIO_RATE, crate::audio::AUDIO_CH);
+    if sender.send(Message::Text(hello.into())).await.is_err() {
+        return;
+    }
+    let mut rx = state.audio.subscribe();
+    let send_task = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(chunk) => {
+                    if sender
+                        .send(Message::Binary(Bytes::from((*chunk).clone())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                // Lagged (viewer fell behind): skip ahead rather than die.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    // Drain anything the viewer sends (it shouldn't send much) until it closes.
+    while let Some(Ok(_)) = receiver.next().await {}
     send_task.abort();
 }
 
@@ -305,6 +395,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/ws", get(ws_upgrade))
+        .route("/audio", get(audio_ws))
         .route("/upload", post(upload))
         .route("/text", post(text))
         .route("/health", get(|| async { "ok" }))

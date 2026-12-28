@@ -100,6 +100,7 @@
       <span id="res">—</span>
     </span>
     <span class="btns">
+      <button id="soundBtn" title="Hear this PC's sound">🔈 Sound</button>
       <button id="sendBtn" title="Send a file or text to this PC">Send</button>
       <button id="fitBtn" title="Switch between fit and fill">Fit</button>
       <button id="fsBtn">Fullscreen</button>
@@ -147,6 +148,7 @@
   const KIND = "__KIND__"; // "game" or "app" — detected on the host
   const CTRL_ON = ("__CTRL__" !== "0"); // host allows control
   const FILES_ON = ("__FILES__" !== "0"); // host allows file/text sending
+  const AUDIO_ON = ("__AUDIO__" !== "0"); // host streams its sound
 
   let ws = null, connected = false, gotFrame = false, retry = 0;
   let lastFrameAt = 0, gaming = false, armGame = (CTRL_ON && KIND === "game");
@@ -208,6 +210,11 @@
   setInterval(() => { if (connected && ws && ws.readyState === 1) {
     const id = ++pingSeq; pingTimes.set(id, performance.now()); send({ t:"ping", id });
     if (pingTimes.size > 30) pingTimes.clear();
+    // Report our frame rate so the host can adapt quality — but only while frames are
+    // actually arriving, so a still screen (which sends nothing) isn't read as congestion.
+    const now = performance.now();
+    while (frameStamps.length && now - frameStamps[0] > 1000) frameStamps.shift();
+    if (gotFrame && frameStamps.length >= 2) send({ t:"stat", fps: frameStamps.length });
   }}, 1000);
   setInterval(() => {
     const now = performance.now();
@@ -216,7 +223,43 @@
     pingEl.textContent = latency == null ? "—" : String(latency);
   }, 500);
 
-  function send(o) { if (!CTRL_ON && o.t !== "ping") return; if (ws && connected && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+  function send(o) { if (!CTRL_ON && o.t !== "ping" && o.t !== "stat") return; if (ws && connected && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+  // ---- audio (this PC's sound). Starts on a click to satisfy browser autoplay rules. ----
+  let actx = null, audioWs = null, audioOn = false, aRate = 48000, aCh = 2, playHead = 0;
+  const soundBtn = document.getElementById("soundBtn");
+  if (!AUDIO_ON) { soundBtn.style.display = "none"; }
+  function audioUrl() { const p = location.protocol === "https:" ? "wss:" : "ws:"; return p + "//" + location.host + "/audio?k=" + encodeURIComponent(key); }
+  function toggleAudio() {
+    if (audioOn) { audioOn = false; if (audioWs) { try { audioWs.close(); } catch (e) {} audioWs = null; }
+      soundBtn.classList.remove("primary"); soundBtn.textContent = "🔈 Sound"; return; }
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    actx.resume(); audioOn = true; playHead = 0;
+    soundBtn.classList.add("primary"); soundBtn.textContent = "🔊 Sound on"; connectAudio();
+  }
+  function connectAudio() {
+    if (!audioOn) return;
+    audioWs = new WebSocket(audioUrl());
+    audioWs.binaryType = "arraybuffer";
+    audioWs.onmessage = (ev) => {
+      if (typeof ev.data === "string") { try { const m = JSON.parse(ev.data); if (m.rate) { aRate = m.rate; aCh = m.ch || 2; } } catch (e) {} return; }
+      playPcm(ev.data);
+    };
+    audioWs.onclose = () => { if (audioOn) setTimeout(connectAudio, 500); };
+    audioWs.onerror = () => { try { audioWs.close(); } catch (e) {} };
+  }
+  function playPcm(buf) {
+    if (!actx || !audioOn) return;
+    const i16 = new Int16Array(buf); const frames = (i16.length / aCh) | 0;
+    if (frames <= 0) return;
+    const ab = actx.createBuffer(aCh, frames, aRate);
+    for (let c = 0; c < aCh; c++) { const ch = ab.getChannelData(c); for (let i = 0; i < frames; i++) ch[i] = i16[i * aCh + c] / 32768; }
+    const src = actx.createBufferSource(); src.buffer = ab; src.connect(actx.destination);
+    const now = actx.currentTime;
+    if (playHead < now + 0.02) playHead = now + 0.08; // small jitter buffer; resync if behind
+    src.start(playHead); playHead += ab.duration;
+  }
+  soundBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleAudio(); });
 
   // ---- auto-hiding bar ----
   let hideTimer = 0;
