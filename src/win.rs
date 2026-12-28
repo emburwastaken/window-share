@@ -6,24 +6,26 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{FALSE, HWND, LPARAM, RECT, TRUE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    SendInput, SetFocus, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE,
-    GetWindowLongW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GetWindowLongW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
 // Render even DirectComposition / Chromium (Electron) windows, occluded or not.
@@ -32,6 +34,7 @@ const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn PrintWindow(hwnd: *mut c_void, hdc: *mut c_void, flags: u32) -> i32;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
 }
 
 pub fn init_dpi() {
@@ -283,8 +286,32 @@ pub fn focus(handle: isize) {
         if IsIconic(hwnd) == TRUE {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            SetFocus(hwnd);
+            return;
+        }
+        // Windows blocks a background process from stealing the foreground unless its
+        // input queue is attached to the current foreground window's. Attach, raise,
+        // then detach — so injected keystrokes actually land in the shared window.
+        let cur = GetCurrentThreadId();
+        let fg_tid = if fg.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, ptr::null_mut())
+        };
+        let tgt_tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+        if fg_tid != 0 {
+            AttachThreadInput(cur, fg_tid, TRUE);
+        }
+        AttachThreadInput(cur, tgt_tid, TRUE);
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+        AttachThreadInput(cur, tgt_tid, FALSE);
+        if fg_tid != 0 {
+            AttachThreadInput(cur, fg_tid, FALSE);
+        }
     }
 }
 

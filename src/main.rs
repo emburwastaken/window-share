@@ -128,6 +128,42 @@ fn main() {
         port: PORT,
     };
 
+    // Dev/test only: WINDOW_SHARE_TEST=<title substring> auto-shares that window on
+    // launch, served on loopback with WINDOW_SHARE_TOKEN (or a fixed key). Normal runs
+    // never set this, so it has no effect in the shipped app.
+    if let Ok(sub) = std::env::var("WINDOW_SHARE_TEST") {
+        match win::list_windows()
+            .into_iter()
+            .find(|w| w.title.to_lowercase().contains(&sub.to_lowercase()))
+        {
+            Some(w) => {
+                let tok = std::env::var("WINDOW_SHARE_TOKEN").unwrap_or_else(|_| "prooftoken".into());
+                *shared.token.lock().unwrap() = tok.clone();
+                *shared.label.lock().unwrap() = w.title.clone();
+                shared.target.store(w.handle as i64, Ordering::Relaxed);
+                println!("[test] sharing \"{}\" at http://localhost:{PORT}/?k={tok}", w.title);
+                if std::env::var("WINDOW_SHARE_TUNNEL").is_ok() {
+                    let ts = Arc::new(Mutex::new(tunnel::TunnelState::Starting));
+                    if let Some(t) = tunnel::start(PORT, ts.clone()) {
+                        std::mem::forget(t); // keep the tunnel up for the process lifetime
+                        let tok2 = tok.clone();
+                        std::thread::spawn(move || {
+                            for _ in 0..40 {
+                                if let tunnel::TunnelState::Ready(u) = &*ts.lock().unwrap() {
+                                    let out = std::env::temp_dir().join("window-share-test-code.txt");
+                                    let _ = std::fs::write(&out, format!("{u}/?k={tok2}"));
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(500));
+                            }
+                        });
+                    }
+                }
+            }
+            None => println!("[test] no window matching \"{sub}\""),
+        }
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([460.0, 600.0])

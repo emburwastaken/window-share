@@ -150,7 +150,7 @@ impl App {
         self.tunnel = tunnel::start(self.shared.port, self.tstate.clone());
         if self.tunnel.is_none() {
             *self.tstate.lock().unwrap() =
-                TunnelState::Failed("Couldn't start the connection helper.".into());
+                TunnelState::Failed("Couldn't start the private connection.".into());
         }
         self.screen = Screen::Share;
     }
@@ -282,7 +282,9 @@ impl App {
         }
 
         ui.add_space(26.0);
-        ui.label(RichText::new("No account, no setup. The connection is made for you.").small().color(MUTED));
+        ui.label(RichText::new("No account, no setup — the connection is made for you.").small().color(MUTED));
+        ui.add_space(2.0);
+        ui.label(RichText::new("Open source · nothing is installed · nothing runs in the background.").small().color(MUTED));
     }
 
     fn pick(&mut self, ui: &mut egui::Ui) {
@@ -375,7 +377,7 @@ impl App {
                 if let Some(m) = self.fail_msg() {
                     ui.colored_label(BAD, m);
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Make sure cloudflared.exe is in the same folder as the app.").small().color(MUTED));
+                    ui.label(RichText::new("Unzip the whole folder and keep both files together (window-share.exe and cloudflared.exe), then open it again.").small().color(MUTED));
                 } else {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().color(ACCENT));

@@ -28,7 +28,7 @@ impl Drop for Tunnel {
     }
 }
 
-/// Find cloudflared.exe next to our own exe, else rely on PATH.
+/// Find cloudflared.exe next to our own exe, then in the working directory, else PATH.
 pub fn cloudflared_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -36,6 +36,12 @@ pub fn cloudflared_path() -> PathBuf {
             if p.exists() {
                 return p;
             }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join("cloudflared.exe");
+        if p.exists() {
+            return p;
         }
     }
     PathBuf::from("cloudflared.exe")
